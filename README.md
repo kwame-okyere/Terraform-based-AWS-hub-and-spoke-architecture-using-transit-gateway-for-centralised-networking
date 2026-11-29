@@ -1,251 +1,314 @@
 # AWS Hub-and-Spoke Network with Terraform
 
-A Terraform project that defines an AWS hub-and-spoke network using an AWS Transit Gateway. The configuration creates production, development, and shared-services VPCs, one subnet in each VPC, a Transit Gateway, VPC attachments, and separate Transit Gateway route tables for segmentation.
+## Overview
 
-> This repository contains infrastructure definitions only. It has not been deployed, and end-to-end connectivity or isolation has not been verified.
+This project implements a hub-and-spoke network architecture
+using AWS Transit Gateway (TGW) and Terraform.
 
-## Project Overview
+The architecture is designed to provide centralised networking
+between production, development and shared-services VPCs,
+while maintaining routing isolation between production and
+development environments.
 
-The objectives of this project are to:
-
-- Provision multiple isolated AWS VPC networks with Terraform.
-- Use AWS Transit Gateway as the central routing hub.
-- Separate shared-services traffic from spoke VPC traffic using Transit Gateway route tables.
-- Demonstrate repeatable infrastructure implementation with `for_each`, local values, variables, and provider dependency locking.
+The infrastructure is defined using reusable Terraform
+expressions, variables, locals and for_each to reduce
+duplication and improve maintainability.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    TGW["AWS Transit Gateway<br/>TGW: tgw"]
+    P["Production VPC<br/>10.0.0.0/16"]
+    D["Development VPC<br/>10.1.0.0/16"]
+    S["Shared Services VPC<br/>10.2.0.0/16"]
 
-    PROD_RT["TGW Route Table<br/>spokes-rtb"]
-    SHARED_RT["TGW Route Table<br/>shared-rtb"]
+    subgraph TGW["AWS Transit Gateway"]
+        PA["Production Attachment"]
+        DA["Development Attachment"]
+        SA["Shared Services Attachment"]
 
-    PROD["Production VPC<br/>10.0.0.0/16<br/>Subnet: 10.0.1.0/24"]
-    DEV["Development VPC<br/>10.1.0.0/16<br/>Subnet: 10.1.1.0/24"]
-    SHARED["Shared Services VPC<br/>10.2.0.0/16<br/>Subnet: 10.2.1.0/24"]
+        SR["Spokes Route Table"]
+        SH["Shared Route Table"]
 
-    PROD ---|VPC attachment| TGW
-    DEV ---|VPC attachment| TGW
-    SHARED ---|VPC attachment| TGW
+        PA -->|Association| SR
+        DA -->|Association| SR
+        SA -->|Association| SH
 
-    PROD_RT -. "associated with prod and dev" .- PROD
-    SHARED_RT -. "associated with shared" .- SHARED
+        PA -.->|Propagation| SH
+        DA -.->|Propagation| SH
+        SA -.->|Propagation| SR
+    end
 
-    PROD_RT -. "propagates shared routes" .- SHARED_RT
-    SHARED_RT -. "propagates prod/dev routes" .- PROD_RT
+    P --- PA
+    D --- DA
+    S --- SA
 ```
 
-The repository creates three VPCs with one `/24` subnet apiece in availability zone `<region>a`.
+### Network Addressing
 
-## Why Transit Gateway Instead of VPC Peering
+| Environment | VPC CIDR | Subnet CIDR |
+|---|---|---|
+| Production | 10.0.0.0/16 | 10.0.1.0/24 |
+| Development | 10.1.0.0/16 | 10.1.1.0/24 |
+| Shared Services | 10.2.0.0/16 | 10.2.1.0/24 |
 
-AWS Transit Gateway is used instead of direct VPC peering to provide a central, scalable attachment point:
+## Architectural Decisions
 
-- A Transit Gateway supports many VPC attachments through a hub-and-spoke topology without maintaining a separate peering connection for every VPC pair.
-- Transit Gateway route tables provide transitive routing policies and separate route domains.
-- VPC peering requires a nontransitive mesh: a spoke cannot route through another peered VPC to reach a third VPC without additional peering connections.
-- Transit Gateway route-table separation can reduce the scope of route propagation without changing VPC CIDRs.
+### Why Transit Gateway?
 
-Cost and latency trade-offs should be considered:
+Transit Gateway provides a centralised routing architecture
+that reduces the need for individual VPC peering connections
+as the number of VPCs increases.
 
-- Transit Gateway attachments and inter-AZ data processing incur AWS charges. Deployment may create billable resources.
-- A Transit Gateway can introduce a routing hop and associated data-processing latency compared with direct VPC peering.
-- Peering may have lower operational complexity and cost for a small, fixed set of VPCs that require full-mesh connectivity.
-- A Transit Gateway is generally more suitable as the topology grows or when centralized routing and route-table segmentation are required.
+Unlike VPC peering, Transit Gateway supports transitive routing
+and provides separate route tables for controlling network
+segmentation.
 
-## Transit Gateway Routing
+This approach improves:
 
-Default Transit Gateway route-table association and propagation are disabled.
+- Network scalability
+- Centralised routing management
+- Environment segmentation
+- Infrastructure maintainability
 
-| Attachment | Associated route table | Propagated routes |
-| --- | --- | --- |
-| Production | `spokes-rtb` | Routes from shared VPC propagate here; production routes propagate to `shared-rtb` |
-| Development | `spokes-rtb` | Routes from shared VPC propagate here; development routes propagate to `shared-rtb` |
-| Shared | `shared-rtb` | Production and development routes propagate here; shared routes propagate to `spokes-rtb` |
+Transit Gateway introduces additional costs and may not be
+necessary for smaller networks with simple connectivity
+requirements.
 
-The current configuration assumes the following intended segmentation:
+### Network Segmentation
 
-| Source | Production | Development | Shared services |
-| --- | --- | --- | --- |
-| Production | — | Not intended directly | Intended |
-| Development | Not intended directly | — | Intended |
-| Shared services | Intended | Intended | — |
+Default Transit Gateway route table association and
+propagation are disabled to provide explicit control over
+routing behaviour.
 
-This matrix describes the intended routing policy. It is not evidence that the policy is reachable or effective. The VPC route tables do not currently contain routes to the Transit Gateway, and no workloads or validation resources are included.
+Two Transit Gateway route tables are configured:
+
+- Spokes route table
+- Shared services route table
+
+Each VPC attachment is explicitly associated with a route
+table and configured to propagate its VPC routes into the
+appropriate route table.
+
+| VPC Attachment | Association | Propagation |
+|---|---|---|
+| Production | Spokes | Shared |
+| Development | Spokes | Shared |
+| Shared Services | Shared | Spokes |
+
+### Intended Connectivity
+
+| Source | Destination | Intended TGW Routing |
+|---|---|---|
+| Production | Shared Services | Allowed |
+| Development | Shared Services | Allowed |
+| Shared Services | Production | Allowed |
+| Shared Services | Development | Allowed |
+| Production | Development | Denied |
+| Development | Production | Denied |
+
+Production and development attachments use the spokes
+route table, which receives routes from the shared-services
+attachment but not from the production or development
+attachments.
+
+The shared-services attachment uses a separate route table
+that receives routes from both production and development.
+
+This design provides routing isolation between the spoke
+environments at the Transit Gateway layer.
+
+**Important:** The current implementation does not configure
+VPC-side routes targeting the Transit Gateway. The connectivity
+matrix therefore represents intended TGW routing behaviour,
+not verified end-to-end connectivity.
 
 ## Terraform Implementation
 
-### Resources
+The project uses the following Terraform features:
 
-`main.tf` uses:
+- Variables for configurable infrastructure inputs.
+- Locals for reusable expressions and configuration values.
+- for_each for managing multiple resource instances using
+  stable map keys.
+- Conditional expressions for route table selection.
+- Resource references for implicit dependency management.
+- Consistent resource naming and tagging.
 
-- `for_each = var.spokes` to create the production, development, and shared VPCs.
-- `cidrsubnet()` to derive each VPC subnet CIDR from its parent CIDR.
-- `local.subnets` to map subnet names to VPC, Availability Zone, and subnet index.
-- `for_each = aws_ec2_transit_gateway_vpc_attachment.this` to associate or propagate each attachment to a route table.
-- Conditional expressions to assign production and development attachments to the spokes route domain and the shared attachment to the shared route domain.
+Using for_each reduces resource duplication and allows
+additional environments to be introduced through configuration
+changes rather than duplicating resource blocks.
 
-Terraform resource identity is stable because names are derived from map keys:
-
-- VPCs: `aws_vpc.this["prod"]`, `aws_vpc.this["dev"]`, `aws_vpc.this["shared"]`
-- Subnets: `aws_subnet.this["prod_sub"]`, `aws_subnet.this["dev_sub"]`, `aws_subnet.this["shared_sub"]`
-- Attachments: `aws_ec2_transit_gateway_vpc_attachment.this["prod"]`, and corresponding keys for `dev` and `shared`
-- Transit Gateway route tables: `aws_ec2_transit_gateway_route_table.this["spokes"]` and `aws_ec2_transit_gateway_route_table.this["shared"]`
-
-### Variables
-
-`variables.tf` defines:
-
-| Variable | Type | Default | Purpose |
-| --- | --- | --- | --- |
-| `region` | `string` | `eu-north-1` | AWS region and subnet Availability Zone prefix |
-| `spokes` | `map(string)` | Production `10.0.0.0/16`, development `10.1.0.0/16`, shared `10.2.0.0/16` | VPC names and CIDR blocks |
-
-All subnets use availability zone `<region>a`. If the selected region has no zone ending in `a`, deployment may fail.
-
-### Provider
-
-`providers.tf` requires the HashiCorp AWS provider with the constraint `~> 5.0` and configures it using `var.region`.
-
-`.terraform.lock.hcl` locks provider package version `5.100.0`, including its package hashes. The lock file makes provider selection more reproducible across Terraform runs and should be committed for shared infrastructure repositories.
+Stable map keys also help preserve resource identity when
+other entries are added or removed.
 
 ## Repository Structure
 
-```text
-.
-├── .gitignore
-├── .terraform.lock.hcl
-├── README.md
-├── main.tf
-├── providers.tf
-└── variables.tf
-```
-
+| File | Purpose |
+|---|---|
+| main.tf | Infrastructure resource definitions |
+| variables.tf | Input variable declarations |
+| .terraform.lock.hcl | Provider version selections and checksums |
+| .gitignore | Excludes local and sensitive Terraform artifacts |
+| README.md | Project documentation |
+| providers.tf | Terraform provider requirements and configuration |
 ## Prerequisites
 
-- Terraform 1.0 or later
-- AWS CLI, or an IAM role and environment recognized by the AWS provider
-- AWS credentials with permission to create VPC, subnet, and Transit Gateway resources
-- Non-overlapping CIDR values for all VPCs
-- Sufficient service quotas for the target region
+- Terraform installed locally
+- AWS CLI configured with appropriate credentials
+- AWS permissions required for Terraform planning
+- Git
 
-No remote state backend is configured. The repository is suitable for local planning and learning, but a team or production workflow should add a state backend with locking and encryption.
+## Usage
 
-## Plan-Only Usage
+This project can be reviewed using a plan-only workflow.
 
-Initialize providers and modules:
+### 1. Initialise Terraform
 
 ```bash
 terraform init
 ```
 
-Check formatting:
+### 2. Check formatting
 
 ```bash
 terraform fmt -check
 ```
 
-Validate configuration syntax and provider-level consistency:
+### 3. Validate the configuration
 
 ```bash
 terraform validate
 ```
 
-Render the execution plan without applying it:
+### 4. Generate an execution plan
 
 ```bash
 terraform plan
 ```
 
-To calculate a plan for custom values:
+Review the planned resource attributes, network addressing,
+availability zones, attachment configuration and routing
+relationships before considering deployment.
 
-```bash
-terraform plan -var='region=eu-west-1' \
-  -var='spokes={prod="10.10.0.0/16",dev="10.11.0.0/16",shared="10.12.0.0/16"}'
+## Validation Results
+
+The revised configuration was successfully checked using:
+
+- terraform fmt -check
+- terraform validate
+- terraform plan
+
+The execution plan produced:
+
+```text
+Plan: 18 to add, 0 to change, 0 to destroy.
 ```
 
-## Verified Validation Evidence
+### Planned Resources
 
-The repository configuration was evaluated with:
+| Resource | Quantity |
+|---|---:|
+| VPCs | 3 |
+| Subnets | 3 |
+| Transit Gateway | 1 |
+| Transit Gateway VPC attachments | 3 |
+| Transit Gateway route tables | 2 |
+| Transit Gateway route table associations | 3 |
+| Transit Gateway route table propagations | 3 |
+| **Total** | **18** |
 
-- `terraform fmt -check` — passed
-- `terraform validate` — passed
-- `terraform plan` — reported **18 resources to add, 0 to change, and 0 to destroy**
+The plan was reviewed for:
 
-These checks validate formatting, configuration, and the proposed Terraform plan. They do not confirm successful deployment or network behavior.
+- VPC and subnet CIDR allocations
+- Subnet availability zone configuration
+- Resource naming and tagging
+- Transit Gateway configuration
+- Attachment and route table relationships
 
-## Repository Security and `.gitignore`
+The revised configuration was validated using a plan-only
+workflow. Successful planning does not establish successful
+deployment or end-to-end network connectivity.
 
-The repository should not contain AWS access keys, secret keys, session tokens, or unencrypted state containing sensitive values.
+## Security and Repository Hygiene
 
-Terraform-generated local state and dependency directories should remain excluded with entries such as:
+Terraform-generated files and potentially sensitive local
+configuration are excluded from version control using
+.gitignore.
 
 ```gitignore
-.terraform/
-*.tfstate
-*.tfstate.backup
 *.tfvars
-*.tfvars.json
-crash.log
-crash.*.log
+*tfstate*
+.terraform/
+*.edit
 ```
 
-Exclude `*.tfvars` only if real parameter files may contain secrets or environment-specific information. Example variable files without secrets may be kept separately.
+Terraform state files may contain sensitive infrastructure
+information and should not be committed to Git.
 
-Credentials should be supplied through IAM roles, AWS profiles, or environment variables rather than committed variables. `.terraform.lock.hcl` should be retained and reviewed as a provider-dependency change.
+The .terraform.lock.hcl file is committed to preserve
+provider version selections and checksums across environments.
 
-## AWS Cost Considerations
+AWS credentials must not be hardcoded into Terraform
+configuration or committed to the repository.
 
-Deploying this configuration can incur AWS charges, including:
+## Cost Considerations
 
-- One or more billable Transit Gateway attachments
-- Transit Gateway routing and data-processing charges
-- Other network, compute, logging, or support costs added by future resources
-- Cross-Availability-Zone or cross-region data charges if traffic crosses such boundaries
+Deploying this infrastructure may incur AWS charges,
+particularly for:
 
-Transit Gateway and attachment hourly charges differ by AWS region and are subject to change. Consult the AWS pricing pages for the target region and review the AWS Cost Explorer and billing alerts before deployment.
+- Transit Gateway attachment hours
+- Transit Gateway data processing
 
-No AWS resources should be treated as free, and planning-only execution does not create the billable infrastructure.
+Attachment charges can apply even when no network traffic
+is being transferred.
 
-## Known Limitations
+Review current AWS pricing before deploying:
 
-- VPC-side route-table entries to the Transit Gateway are not configured.
-- End-to-end connectivity and isolation have not been verified.
-- The project has not been deployed.
-- Only one `/24` subnet is created per VPC.
-- Subnets exist in only one Availability Zone.
-- No route-table routes, EC2 instances, test workloads, internet gateways, NAT gateways, VPNs, or network endpoints are created.
-- No Transit Gateway Flow Logs, VPC Flow Logs, CloudWatch alarms, or centralized monitoring are configured.
-- No remote backend or state locking is configured.
-- No CIDR overlap validation or address-planning automation is included.
-- The repository contains no license file.
+https://aws.amazon.com/transit-gateway/pricing/
 
-## Potential Improvements
+The recommended workflow for reviewing this project is
+plan-only unless deployment is explicitly required.
 
-- Add VPC route-table resources pointing each subnet to the Transit Gateway.
-- Use separate route tables for a more explicit east-west segmentation model if required.
-- Deploy subnets across two or more Availability Zones for higher availability.
-- Add test instances or a controlled reachability-test mechanism.
-- Enable VPC Flow Logs and Transit Gateway Flow Logs where supported.
-- Configure AWS Config, CloudTrail, encryption, and organizational policies according to account requirements.
-- Add a versioned S3 remote backend and state locking.
-- Add variable validation for AWS regions and non-overlapping CIDR blocks.
-- Publish useful Terraform outputs such as VPC IDs, subnet IDs, attachment IDs, and route-table IDs.
-- Integrate CI checks for formatting, validation, `tflint`, security scanning, and a protected plan workflow.
-- Add a destroy procedure and environment naming strategy for repeatable lifecycle management.
+## Current Limitations
 
-## Cleanup
+- VPC-side routes targeting the Transit Gateway are not
+  currently configured.
+- End-to-end network connectivity has not been verified
+  for the revised configuration.
+- The subnet configuration uses a single availability zone
+  per VPC.
+- Availability zone selection uses the configured region
+  with a fixed availability zone suffix.
+- Production-grade remote state management is not implemented.
+- Network monitoring and automated connectivity testing
+  are not implemented.
 
-Before deploying, review the plan carefully. After deployment, resources created by this configuration can be removed with:
+## Future Improvements
 
-```bash
-terraform destroy
-```
+- Configure VPC-side routing to the Transit Gateway.
+- Implement multi-availability-zone subnet architecture.
+- Introduce secure remote state management.
+- Implement automated connectivity and isolation testing.
+- Add VPC Flow Logs and network monitoring.
+- Introduce automated Terraform validation through CI/CD.
 
-This command can delete billable infrastructure and network resources. In a team environment, require review and authorization before running it.
+## Skills Demonstrated
 
-## License
+- AWS VPC networking
+- Transit Gateway architecture
+- Hub-and-spoke network design
+- Route table association and propagation
+- Network segmentation
+- CIDR allocation
+- Infrastructure as Code with Terraform
+- Terraform resource iteration and dependency management
+- Terraform execution plan analysis
+- Git branching and pull request workflows
 
-No license is currently included in this repository. Add an appropriate license before others are permitted to reuse or distribute the project.
+## Disclaimer
+
+This project is a learning and portfolio implementation
+demonstrating AWS networking and Infrastructure as Code
+principles. It is not presented as a production-ready
+deployment.
