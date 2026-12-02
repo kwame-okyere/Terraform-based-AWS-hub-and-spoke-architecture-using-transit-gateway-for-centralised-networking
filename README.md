@@ -192,7 +192,33 @@ availability zones, attachment configuration and routing
 relationships before considering deployment.
 
 ## Validation Results
+### Proven live (23 October 2026)
 
+This segmentation design was deployed to AWS (eu-north-1) with `terraform apply`
+(18 resources), verified against the live AWS API, then destroyed the same day
+to avoid cost.
+
+Verification read the contents of each Transit Gateway route table:
+
+```bash
+aws ec2 search-transit-gateway-routes \
+  --transit-gateway-route-table-id <route-table-id> \
+  --filters "Name=state,Values=active" \
+  --query 'Routes[].{cidr:DestinationCidrBlock,state:State}' --output table
+```
+
+| TGW route table | Read by | Routes learned (live) | Result |
+|---|---|---|---|
+| Spokes | prod, dev | `10.2.0.0/16` only | prod and dev reach shared services; no route to each other |
+| Shared | shared services | `10.0.0.0/16`, `10.1.0.0/16` | shared services reach prod and dev |
+
+Prod ↔ dev isolation comes from the **absence of a route**, not a deny rule:
+prod and dev never propagate into the Spokes table they both read.
+
+### Current version (plan-only)
+
+Changes since the live deployment are limited to naming and portability
+(tag fixes; subnet AZ now derived from `var.region`). The routing logic is unchanged.
 The revised configuration was successfully checked using:
 
 - terraform fmt -check
@@ -226,9 +252,7 @@ The plan was reviewed for:
 - Transit Gateway configuration
 - Attachment and route table relationships
 
-The revised configuration was validated using a plan-only
-workflow. Successful planning does not establish successful
-deployment or end-to-end network connectivity.
+The live proof above covered the Transit Gateway route tables; end-to-end traffic between instances was not tested.
 
 ## Security and Repository Hygiene
 
@@ -274,8 +298,7 @@ plan-only unless deployment is explicitly required.
 
 - VPC-side routes targeting the Transit Gateway are not
   currently configured.
-- End-to-end network connectivity has not been verified
-  for the revised configuration.
+- End-to-end traffic between instances has not been tested (the live proof covered TGW route tables only).
 - The subnet configuration uses a single availability zone
   per VPC.
 - Availability zone selection uses the configured region
